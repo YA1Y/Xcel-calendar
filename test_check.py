@@ -1,5 +1,5 @@
-"""Scenario tests for check.py. Run: python3 -m unittest test_check"""
-import hashlib, pathlib, tempfile, unittest
+"""Scenario tests for check.py and build.py. Run: python3 -m unittest test_check"""
+import hashlib, json, pathlib, runpy, shutil, subprocess, sys, tempfile, unittest, urllib.error, urllib.request
 import check
 
 U = "https://swimxcel.org/wp-content/uploads/"
@@ -120,6 +120,15 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertNotIn("CHANGED", " ".join(lines))
 
+    def test_site_down_while_downloading_an_image_is_not_a_change(self):
+        def fetch(url):
+            raise check.Unreachable(url + ": HTTP Error 503")
+        with tempfile.TemporaryDirectory() as out:
+            lines, code = check.check(page(U + "2026/09/Oct2026v2.jpg", U + "2026/10/Nov26v1.jpg"),
+                                      data(), fetch, pathlib.Path(out), 2026)
+        self.assertEqual(code, 3)
+        self.assertIn("COULD NOT REACH", lines[0])
+
 BOT_PAGE = b"<!DOCTYPE html><html><head><title>One moment, please...</title></head></html>"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 20
 
@@ -158,6 +167,55 @@ class DownloadTest(unittest.TestCase):
         self.serve(BOT_PAGE, page(U + "2026/10/Nov26v1.jpg").encode())
         self.assertIn("<main", check.get_page())
         self.assertEqual(len(self.sleeps), 1)
+
+class SiteDownTest(unittest.TestCase):
+    """A site that's down or answers with an HTTP error is "nothing known" (exit 3), not exit 1."""
+    def setUp(self):
+        self.orig = urllib.request.urlopen
+
+    def tearDown(self):
+        urllib.request.urlopen = self.orig
+
+    def fail_with(self, err):
+        def urlopen(*args, **kwargs):
+            raise err
+        urllib.request.urlopen = urlopen
+
+    def test_http_error_and_timeout_are_unreachable(self):
+        for err in (urllib.error.HTTPError(check.PAGE, 503, "Service Unavailable", {}, None),
+                    urllib.error.URLError("Name or service not known"), TimeoutError("timed out")):
+            self.fail_with(err)
+            with self.assertRaises(check.Unreachable):
+                check.get(check.PAGE)
+
+    def test_script_exits_3_when_the_page_cannot_be_reached(self):
+        self.fail_with(urllib.error.HTTPError(check.PAGE, 503, "Service Unavailable", {}, None))
+        with tempfile.TemporaryDirectory() as out:
+            argv, sys.argv = sys.argv, ["check.py", out]
+            try:
+                with self.assertRaises(SystemExit) as done:
+                    runpy.run_path(str(pathlib.Path(check.__file__)), run_name="__main__")
+            finally:
+                sys.argv = argv
+        self.assertEqual(done.exception.code, 3)
+
+class BuildTest(unittest.TestCase):
+    """build.py, run on a copy of events.json, in a folder of its own."""
+    def build(self, title):
+        d = json.loads((pathlib.Path(__file__).parent / "events.json").read_text())
+        d["all_day"] = [["2026-12-20", "2026-12-20", title, ""]]
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy(pathlib.Path(__file__).parent / "build.py", tmp)
+            (pathlib.Path(tmp) / "events.json").write_text(json.dumps(d))
+            subprocess.run([sys.executable, "-I", "build.py"], cwd=tmp, check=True, capture_output=True)
+            return (pathlib.Path(tmp) / "xcel-grp5.ics").read_bytes()
+
+    def test_long_lines_with_accents_stay_within_75_bytes(self):
+        title = "Réunion des nageurs – Fête de fin d’année à la piscine DeNunzio, Université de Princeton, salle B"
+        ics = self.build(title)
+        self.assertTrue(all(len(line) <= 75 for line in ics.split(b"\r\n")), "a line is longer than 75 bytes")
+        unfolded = ics.decode("utf-8").replace("\r\n ", "")
+        self.assertIn("SUMMARY:" + title.replace(",", "\\,"), unfolded)
 
 if __name__ == "__main__":
     unittest.main()
