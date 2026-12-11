@@ -9,10 +9,18 @@ def esc(s):
     return s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
 def fold(line):
-    out = []
-    while len(line.encode()) > 73:
-        out.append(line[:73]); line = " " + line[73:]
-    return "\r\n".join(out + [line])
+    """Split a long line as RFC 5545 asks (at most 75 bytes a line), counting bytes, not
+    characters, so accents or curly quotes can't make a line too long, and never cutting
+    a character in two."""
+    out, cur, size = [], "", 0
+    for ch in line:
+        n = len(ch.encode())
+        if size + n > 73:
+            out.append(cur)
+            cur, size = " ", 0
+        cur += ch
+        size += n
+    return "\r\n".join(out + [cur])
 
 lines = [
     "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//xcel-swim-calendar//EN", "CALSCALE:GREGORIAN",
